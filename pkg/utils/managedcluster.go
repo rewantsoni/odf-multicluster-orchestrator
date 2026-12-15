@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
-	clusterIDLabelKey                  = "clusterID"
+	// ClusterIDClusterClaimName is the reserved OCM ClusterClaim holding the unique cluster ID
+	ClusterIDClusterClaimName = "id.k8s.io"
+	// ManagedClusterIDIndexName is the cache field index on the id.k8s.io ClusterClaim value
+	ManagedClusterIDIndexName          = "status.clusterClaims.id.k8s.io"
 	OdfInfoClusterClaimNamespacedName  = "odfinfo.odf.openshift.io"
 	IbmScaleClusterClaimNamespacedName = "scale.spectrum.ibm.com"
 )
@@ -23,28 +25,56 @@ var SupportedStorageVendorClaims = []string{
 	IbmScaleClusterClaimNamespacedName,
 }
 
-// GetManagedClusterById fetches a ManagedCluster by its cluster ID label
-func GetManagedClusterById(ctx context.Context, c client.Client, clusterId string) (*clusterv1.ManagedCluster, error) {
-	managedClusterList := &clusterv1.ManagedClusterList{}
-
-	labelSelector := labels.SelectorFromSet(labels.Set{
-		clusterIDLabelKey: clusterId,
-	})
-
-	listOptions := &client.ListOptions{
-		LabelSelector: labelSelector,
+// GetClusterID returns the cluster ID (id.k8s.io ClusterClaim) of the named ManagedCluster.
+// On OpenShift clusters managed by ACM/MCE this is the ClusterVersion ID.
+func GetClusterID(ctx context.Context, c client.Client, clusterName string) (string, error) {
+	var managedCluster clusterv1.ManagedCluster
+	if err := c.Get(ctx, types.NamespacedName{Name: clusterName}, &managedCluster); err != nil {
+		return "", err
 	}
-	err := c.List(ctx, managedClusterList, listOptions)
-	if err != nil {
+	for _, claim := range managedCluster.Status.ClusterClaims {
+		if claim.Name == ClusterIDClusterClaimName && claim.Value != "" {
+			return claim.Value, nil
+		}
+	}
+	return "", fmt.Errorf("cannot find ClusterClaim %q in ManagedCluster %q status", ClusterIDClusterClaimName, clusterName)
+}
+
+// ManagedClusterIDIndexFunc indexes ManagedClusters by their id.k8s.io ClusterClaim value.
+// Register it with ManagedClusterIDIndexName on the manager cache (and on fake clients in tests).
+func ManagedClusterIDIndexFunc(o client.Object) []string {
+	mc, ok := o.(*clusterv1.ManagedCluster)
+	if !ok {
+		return nil
+	}
+	for _, claim := range mc.Status.ClusterClaims {
+		if claim.Name == ClusterIDClusterClaimName && claim.Value != "" {
+			return []string{claim.Value}
+		}
+	}
+	return nil
+}
+
+// GetManagedClusterById fetches the ManagedCluster whose id.k8s.io ClusterClaim matches clusterId.
+// The client must have ManagedClusterIDIndexName registered.
+func GetManagedClusterById(ctx context.Context, c client.Client, clusterId string) (*clusterv1.ManagedCluster, error) {
+	if clusterId == "" {
+		return nil, fmt.Errorf("cluster ID must not be empty")
+	}
+
+	managedClusterList := &clusterv1.ManagedClusterList{}
+	if err := c.List(ctx, managedClusterList, client.MatchingFields{ManagedClusterIDIndexName: clusterId}); err != nil {
 		return nil, fmt.Errorf("failed to list managed clusters: %v", err)
 	}
 
-	if len(managedClusterList.Items) == 0 {
+	switch len(managedClusterList.Items) {
+	case 0:
 		return nil, fmt.Errorf("managed cluster with ID %s not found", clusterId)
+	case 1:
+		return &managedClusterList.Items[0], nil
+	default:
+		return nil, fmt.Errorf("found %d managed clusters with ID %s, expected exactly one", len(managedClusterList.Items), clusterId)
 	}
-
-	// Return the first matching ManagedCluster (there should only be one)
-	return &managedClusterList.Items[0], nil
 }
 
 // GetNamespacedNameFromClusterClaim extracts a namespaced name from a specific ClusterClaim

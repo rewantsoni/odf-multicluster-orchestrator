@@ -47,6 +47,13 @@ const (
 
 func (r *ManagedClusterViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.Logger.Info("Setting up ManagedClusterViewReconciler with manager")
+
+	// Index ManagedClusters by their id.k8s.io ClusterClaim for utils.GetManagedClusterById
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &clusterv1.ManagedCluster{},
+		utils.ManagedClusterIDIndexName, utils.ManagedClusterIDIndexFunc); err != nil {
+		return fmt.Errorf("failed to index ManagedClusters by cluster ID: %w", err)
+	}
+
 	managedClusterViewPredicate := predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			obj, ok := e.ObjectNew.(*viewv1beta1.ManagedClusterView)

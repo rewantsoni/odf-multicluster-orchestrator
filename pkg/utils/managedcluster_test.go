@@ -1,8 +1,14 @@
 package utils
 
 import (
+	"context"
 	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"k8s.io/apimachinery/pkg/types"
 	clusterv1 "open-cluster-management.io/api/cluster/v1"
@@ -255,4 +261,73 @@ func Test_HasRequiredIbmScaleKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newManagedClusterWithClaims(name string, claims ...clusterv1.ManagedClusterClaim) *clusterv1.ManagedCluster {
+	return &clusterv1.ManagedCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status:     clusterv1.ManagedClusterStatus{ClusterClaims: claims},
+	}
+}
+
+func TestGetClusterIDAndManagedClusterById(t *testing.T) {
+	scheme := runtime.NewScheme()
+	assert.NoError(t, clusterv1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&clusterv1.ManagedCluster{}, ManagedClusterIDIndexName, ManagedClusterIDIndexFunc).
+		WithObjects(
+			newManagedClusterWithClaims("cluster1", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName, Value: "id-1"}),
+			newManagedClusterWithClaims("cluster2", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName, Value: "id-2"}),
+			newManagedClusterWithClaims("dup-a", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName, Value: "id-dup"}),
+			newManagedClusterWithClaims("dup-b", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName, Value: "id-dup"}),
+			newManagedClusterWithClaims("no-claim"),
+			newManagedClusterWithClaims("empty-claim", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName}),
+			&clusterv1.ManagedCluster{ObjectMeta: metav1.ObjectMeta{Name: "label-only", Labels: map[string]string{"clusterID": "id-label"}}},
+		).Build()
+	ctx := context.TODO()
+
+	id, err := GetClusterID(ctx, c, "cluster2")
+	assert.NoError(t, err)
+	assert.Equal(t, "id-2", id)
+
+	_, err = GetClusterID(ctx, c, "no-claim")
+	assert.Error(t, err)
+
+	_, err = GetClusterID(ctx, c, "empty-claim")
+	assert.Error(t, err)
+
+	// the legacy clusterID label is no longer used
+	_, err = GetClusterID(ctx, c, "label-only")
+	assert.Error(t, err)
+	_, err = GetManagedClusterById(ctx, c, "id-label")
+	assert.Error(t, err)
+
+	_, err = GetClusterID(ctx, c, "missing")
+	assert.Error(t, err)
+
+	mc, err := GetManagedClusterById(ctx, c, "id-1")
+	assert.NoError(t, err)
+	assert.Equal(t, "cluster1", mc.Name)
+
+	_, err = GetManagedClusterById(ctx, c, "id-3")
+	assert.Error(t, err)
+
+	_, err = GetManagedClusterById(ctx, c, "")
+	assert.Error(t, err)
+
+	_, err = GetManagedClusterById(ctx, c, "id-dup")
+	assert.Error(t, err)
+}
+
+func TestManagedClusterIDIndexFunc(t *testing.T) {
+	assert.Equal(t, []string{"id-1"}, ManagedClusterIDIndexFunc(
+		newManagedClusterWithClaims("c1", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName, Value: "id-1"})))
+	assert.Equal(t, []string{"id-1"}, ManagedClusterIDIndexFunc(
+		newManagedClusterWithClaims("c1",
+			clusterv1.ManagedClusterClaim{Name: OdfInfoClusterClaimNamespacedName, Value: "ns/name"},
+			clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName, Value: "id-1"})))
+	assert.Nil(t, ManagedClusterIDIndexFunc(newManagedClusterWithClaims("c1")))
+	assert.Nil(t, ManagedClusterIDIndexFunc(
+		newManagedClusterWithClaims("c1", clusterv1.ManagedClusterClaim{Name: ClusterIDClusterClaimName})))
+	assert.Nil(t, ManagedClusterIDIndexFunc(&metav1.PartialObjectMetadata{}))
 }

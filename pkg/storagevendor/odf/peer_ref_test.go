@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	multiclusterv1alpha1 "github.com/red-hat-storage/odf-multicluster-orchestrator/api/v1alpha1"
+	"github.com/red-hat-storage/odf-multicluster-orchestrator/pkg/utils"
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
@@ -98,16 +99,20 @@ storageCluster:
 		&clusterv1.ManagedCluster{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "cluster1",
-				Labels: map[string]string{
-					"clusterID": "fb64afb3-d933-42a9-a25b-e119652a8db6",
+			},
+			Status: clusterv1.ManagedClusterStatus{
+				ClusterClaims: []clusterv1.ManagedClusterClaim{
+					{Name: utils.ClusterIDClusterClaimName, Value: "fb64afb3-d933-42a9-a25b-e119652a8db6"},
 				},
 			},
 		},
 		&clusterv1.ManagedCluster{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "cluster2",
-				Labels: map[string]string{
-					"clusterID": "4524a27b-03ab-4f35-9441-b51e1267a10b",
+			},
+			Status: clusterv1.ManagedClusterStatus{
+				ClusterClaims: []clusterv1.ManagedClusterClaim{
+					{Name: utils.ClusterIDClusterClaimName, Value: "4524a27b-03ab-4f35-9441-b51e1267a10b"},
 				},
 			},
 		},

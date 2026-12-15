@@ -31,7 +31,9 @@ func TestCreateOrUpdateODFConfigMap(t *testing.T) {
 	_ = corev1.AddToScheme(s)
 	_ = clusterv1.AddToScheme(s)
 
-	c := fake.NewClientBuilder().WithScheme(s).Build()
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithIndex(&clusterv1.ManagedCluster{}, utils.ManagedClusterIDIndexName, utils.ManagedClusterIDIndexFunc).
+		Build()
 	os.Setenv("POD_NAMESPACE", "openshift-operators")
 	logger := utils.GetLogger(utils.GetZapLogger(true))
 
@@ -64,8 +66,10 @@ func TestCreateOrUpdateODFConfigMap(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name,
 				UID:  types.UID(uuid.New().String()),
-				Labels: map[string]string{
-					"clusterID": clusterID,
+			},
+			Status: clusterv1.ManagedClusterStatus{
+				ClusterClaims: []clusterv1.ManagedClusterClaim{
+					{Name: utils.ClusterIDClusterClaimName, Value: clusterID},
 				},
 			},
 		}
@@ -201,7 +205,9 @@ func TestCreateOrUpdateScaleInfoConfigMap(t *testing.T) {
 	_ = corev1.AddToScheme(s)
 	_ = clusterv1.AddToScheme(s)
 
-	c := fake.NewClientBuilder().WithScheme(s).Build()
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithIndex(&clusterv1.ManagedCluster{}, utils.ManagedClusterIDIndexName, utils.ManagedClusterIDIndexFunc).
+		Build()
 	os.Setenv("POD_NAMESPACE", "openshift-operators")
 	logger := utils.GetLogger(utils.GetZapLogger(true))
 
@@ -234,8 +240,10 @@ func TestCreateOrUpdateScaleInfoConfigMap(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name,
 				UID:  types.UID(uuid.New().String()),
-				Labels: map[string]string{
-					"clusterID": clusterID,
+			},
+			Status: clusterv1.ManagedClusterStatus{
+				ClusterClaims: []clusterv1.ManagedClusterClaim{
+					{Name: utils.ClusterIDClusterClaimName, Value: clusterID},
 				},
 			},
 		}
