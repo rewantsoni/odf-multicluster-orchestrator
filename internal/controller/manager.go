@@ -9,6 +9,7 @@ import (
 	"github.com/red-hat-storage/odf-multicluster-orchestrator/addons/tokenexchange"
 	multiclusterv1alpha1 "github.com/red-hat-storage/odf-multicluster-orchestrator/api/v1alpha1"
 	"github.com/red-hat-storage/odf-multicluster-orchestrator/internal/controller/clusterversion"
+	"github.com/red-hat-storage/odf-multicluster-orchestrator/internal/controller/crdspresence"
 	"github.com/red-hat-storage/odf-multicluster-orchestrator/internal/controller/drplacementcontrol"
 	"github.com/red-hat-storage/odf-multicluster-orchestrator/internal/controller/drpolicy"
 	"github.com/red-hat-storage/odf-multicluster-orchestrator/internal/controller/managedcluster"
@@ -167,6 +168,20 @@ func (o *ManagerOptions) runManager(ctx context.Context) {
 	}
 	createByMCOLabelSelector := labels.NewSelector().Add(*createByMCOLabelReq)
 
+	// Some APIs are optional (OpenShift ClusterVersion/ConsolePlugin, OCS TLSProfile). Check
+	// which CRDs exist before the manager starts, so we only cache and watch what is served.
+	// The CrdsPresence controller restarts the process if this changes later.
+	apiClient, err := client.New(config, client.Options{Scheme: mgrScheme})
+	if err != nil {
+		logger.Error("Failed to create API client", "error", err)
+		os.Exit(1)
+	}
+	availableCrds, err := utils.GetAvailableCRDNames(ctx, apiClient)
+	if err != nil {
+		logger.Error("Failed to get available CRDs", "error", err)
+		os.Exit(1)
+	}
+
 	// Configure cache to only cache the resources we actually need.
 	// This reduces memory footprint by filtering out unnecessary resources.
 	cacheOptions := cache.Options{
@@ -222,10 +237,6 @@ func (o *ManagerOptions) runManager(ctx context.Context) {
 			&viewv1beta1.ManagedClusterView{}: {
 				Label: createByMCOLabelSelector,
 			},
-			// Only cache the specific TLSProfile resource we monitor
-			&ocstlsv1.TLSProfile{}: {
-				Field: fields.SelectorFromSet(fields.Set{"metadata.name": utils.TLSProfileName}),
-			},
 			// Only cache ConfigMaps in the operator namespace to reduce memory usage.
 			// Controllers watch specific ConfigMaps (odf-client-info, ramen-hub-operator-config)
 			// which are all in the operator namespace.
@@ -267,6 +278,16 @@ func (o *ManagerOptions) runManager(ctx context.Context) {
 				},
 			},
 		},
+	}
+
+	// ByObject entries are resolved against the API server when the cache is created, so the
+	// TLSProfile filter is only added if its CRD exists now. If the CRD is installed later, the
+	// ClusterVersion controller adds a dynamic watch (unfiltered until the next restart).
+	if availableCrds[utils.TLSProfileCrdName] {
+		// Only cache the specific TLSProfile resource we monitor
+		cacheOptions.ByObject[&ocstlsv1.TLSProfile{}] = cache.ByObject{
+			Field: fields.SelectorFromSet(fields.Set{"metadata.name": utils.TLSProfileName}),
+		}
 	}
 
 	mgr, err := ctrl.NewManager(config, ctrl.Options{
@@ -344,14 +365,33 @@ func (o *ManagerOptions) runManager(ctx context.Context) {
 		os.Exit(1)
 	}
 
-	if err = (&clusterversion.ClusterVersionReconciler{
+	if clusterversion.IsSupported(availableCrds) {
+		if err = (&clusterversion.ClusterVersionReconciler{
+			Client:            mgr.GetClient(),
+			Scheme:            mgr.GetScheme(),
+			Logger:            logger.With("controller", "ClusterVersionReconciler"),
+			ConsolePort:       o.MulticlusterConsolePort,
+			OperatorNamespace: currentNamespace,
+		}).SetupWithManager(mgr); err != nil {
+			logger.Error("Failed to create ClusterVersion controller", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		logger.Info("ClusterVersion or ConsolePlugin CRD not found, skipping the ClusterVersion controller (console plugin setup)",
+			"clusterVersionCRD", utils.ClusterVersionCrdName, "consolePluginCRD", utils.ConsolePluginCrdName)
+	}
+
+	// Cancelling ctx stops both managers; runManager then returns and the container restarts.
+	ctx, shutdownContainer := context.WithCancel(ctx)
+	defer shutdownContainer()
+
+	if err = (&crdspresence.CrdsPresenceReconciler{
 		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		Logger:            logger.With("controller", "ClusterVersionReconciler"),
-		ConsolePort:       o.MulticlusterConsolePort,
-		OperatorNamespace: currentNamespace,
+		Logger:            logger.With("controller", "CrdsPresenceReconciler"),
+		AvailableCrds:     availableCrds,
+		ShutdownContainer: shutdownContainer,
 	}).SetupWithManager(mgr); err != nil {
-		logger.Error("Failed to create ClusterVersion controller", "error", err)
+		logger.Error("Failed to create CrdsPresence controller", "error", err)
 		os.Exit(1)
 	}
 

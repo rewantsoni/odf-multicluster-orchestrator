@@ -34,11 +34,15 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 const testNamespace = "openshift-operators"
@@ -50,18 +54,68 @@ func newTestScheme() *runtime.Scheme {
 	utilruntime.Must(appsv1.AddToScheme(s))
 	utilruntime.Must(corev1.AddToScheme(s))
 	utilruntime.Must(ocstlsv1.AddToScheme(s))
+	utilruntime.Must(extv1.AddToScheme(s))
 	return s
 }
 
 func newTestReconciler(scheme *runtime.Scheme, objs ...runtime.Object) *ClusterVersionReconciler {
 	client := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(objs...).Build()
-	return &ClusterVersionReconciler{
+	r := &ClusterVersionReconciler{
 		Client:            client,
 		Scheme:            scheme,
 		Logger:            slog.Default(),
 		ConsolePort:       9001,
 		OperatorNamespace: testNamespace,
 	}
+	// TLSProfile CRD found and dynamic watch established
+	r.crdsBeingWatched.Store(utils.TLSProfileCrdName, true)
+	return r
+}
+
+// fakeController records dynamic watches; other Controller methods are not used.
+type fakeController struct {
+	controller.Controller
+	watches int
+}
+
+func (f *fakeController) Watch(_ source.TypedSource[reconcile.Request]) error {
+	f.watches++
+	return nil
+}
+
+func TestSetupTLSProfileWatch(t *testing.T) {
+	tlsCrd := &extv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: utils.TLSProfileCrdName, UID: "uid-1"}}
+
+	t.Run("no watch while the CRD is absent", func(t *testing.T) {
+		r := newTestReconciler(newTestScheme())
+		r.crdsBeingWatched.Store(utils.TLSProfileCrdName, false)
+		fc := &fakeController{}
+		r.controller = fc
+
+		require.NoError(t, r.setupTLSProfileWatch(context.TODO()))
+		assert.Equal(t, 0, fc.watches)
+		assert.False(t, r.tlsProfileWatchEstablished())
+	})
+
+	t.Run("watch added once when the CRD appears", func(t *testing.T) {
+		r := newTestReconciler(newTestScheme(), tlsCrd)
+		r.crdsBeingWatched.Store(utils.TLSProfileCrdName, false)
+		fc := &fakeController{}
+		r.controller = fc
+
+		require.NoError(t, r.setupTLSProfileWatch(context.TODO()))
+		require.NoError(t, r.setupTLSProfileWatch(context.TODO()))
+		assert.Equal(t, 1, fc.watches)
+		assert.True(t, r.tlsProfileWatchEstablished())
+	})
+}
+
+func TestIsSupported(t *testing.T) {
+	assert.True(t, IsSupported(map[string]bool{utils.ClusterVersionCrdName: true, utils.ConsolePluginCrdName: true}))
+	assert.False(t, IsSupported(map[string]bool{utils.ClusterVersionCrdName: true}))
+	assert.False(t, IsSupported(map[string]bool{utils.ConsolePluginCrdName: true}))
+	assert.False(t, IsSupported(map[string]bool{utils.TLSProfileCrdName: true}))
+	assert.False(t, IsSupported(nil))
 }
 
 func TestEnsureConsolePlugin(t *testing.T) {
@@ -176,5 +230,34 @@ func TestEnsureNginxConfigMap_WithNonMatchingTLSProfile(t *testing.T) {
 	require.NoError(t, r.Client.Get(context.TODO(), types.NamespacedName{
 		Name: console.NginxConfigMapName, Namespace: testNamespace,
 	}, cm))
+	assert.NotContains(t, cm.Data[console.NginxConfKey], "ssl_protocols")
+}
+
+func TestEnsureNginxConfigMap_TLSProfileNotWatched(t *testing.T) {
+	scheme := newTestScheme()
+	tlsProfile := &ocstlsv1.TLSProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      utils.TLSProfileName,
+			Namespace: testNamespace,
+		},
+		Spec: ocstlsv1.TLSProfileSpec{
+			Rules: []ocstlsv1.TLSProfileRules{{
+				Selectors: []ocstlsv1.Selector{
+					ocstlsv1.Selector(utils.TLSProfileDomain + "/" + utils.TLSProfileServer),
+				},
+				Config: ocstlsv1.TLSConfig{Version: ocstlsv1.VersionTLS1_3},
+			}},
+		},
+	}
+	r := newTestReconciler(scheme, tlsProfile)
+	r.crdsBeingWatched.Store(utils.TLSProfileCrdName, false)
+
+	require.NoError(t, r.ensureNginxConfigMap(context.TODO()))
+
+	cm := &corev1.ConfigMap{}
+	require.NoError(t, r.Client.Get(context.TODO(), types.NamespacedName{
+		Name: console.NginxConfigMapName, Namespace: testNamespace,
+	}, cm))
+	// TLSProfile is ignored until its CRD is found and the watch is established: default TLS settings
 	assert.NotContains(t, cm.Data[console.NginxConfKey], "ssl_protocols")
 }
